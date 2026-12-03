@@ -18,42 +18,98 @@ import io.github.libxposed.api.XposedModule;
 /**
  * HyperOS 4: allow any Android widget to be dragged to the -1 screen (App Vault).
  *
- * <p>The launcher and the assistant both decide whether a widget is MIUI-capable by
- * reading the receiver metadata key {@code miuiWidget}. Third-party widget providers
- * never declare it, so the -1 screen drop target is not even shown while dragging.
+ * <p>The launcher and the assistant decide whether a widget is MIUI-capable by reading the
+ * receiver metadata key {@code miuiWidget}. Third-party widget providers never declare it, so
+ * the -1 screen drop target is not shown while dragging.
  *
- * <p>This module adds {@code miuiWidget=true} to the metadata of every receiver that
- * declares {@code android.appwidget.provider}, inside both {@code com.miui.home} and
- * {@code com.miui.personalassistant}. No other behaviour is changed.
+ * <p>HyperOS 4's launcher is a Flutter/Rust process started from a child zygote; Xposed cannot
+ * inject into it. Instead we patch the metadata at its source: the PackageManager service in
+ * {@code system_server}. Every client (launcher, assistant, any app) then sees
+ * {@code miuiWidget=true} for every app widget provider.
  */
 public class HookEntry extends XposedModule {
     private static final String TAG = "HyperMinusWidget";
+    private static final String SYSTEM_SERVER = "android";
     private static final String KEY_WIDGET_PROVIDER = "android.appwidget.provider";
     private static final String KEY_MIUI_WIDGET = "miuiWidget";
     private static final Set<String> LOGGED = Collections.synchronizedSet(new HashSet<>());
 
+    /** Class that answers IPackageManager.getReceiverInfo in system_server. */
+    private static final String[] SYSTEM_PM_CLASSES = {
+            "com.android.server.pm.IPackageManagerBase",
+            "com.android.server.pm.ComputerEngine",
+    };
+
+    private static final String[] PM_METHODS = {
+            "getReceiverInfo",
+            "getReceiverInfoAsUser",
+            "getActivityInfo",
+            "getPackageInfo",
+            "getPackageInfoAsUser",
+            "generatePackageInfo",
+    };
+
     @Override
     public void onPackageLoaded(@NonNull PackageLoadedParam param) {
         String pkg = param.getPackageName();
-        if (!"com.miui.home".equals(pkg) && !"com.miui.personalassistant".equals(pkg)) {
+        boolean systemServer = SYSTEM_SERVER.equals(pkg);
+        if (!systemServer && !"com.miui.home".equals(pkg)
+                && !"com.miui.personalassistant".equals(pkg)) {
             return;
         }
 
         ClassLoader cl = param.getDefaultClassLoader();
         log(Log.INFO, TAG, pkg + " loaded, installing widget metadata hooks", null);
 
-        Class<?> pmClass = resolvePackageManagerClass(cl);
-        if (pmClass == null) {
-            log(Log.WARN, TAG, "ApplicationPackageManager not found in " + pkg, null);
-            return;
+        if (systemServer) {
+            for (String className : SYSTEM_PM_CLASSES) {
+                Class<?> clazz = findClass(cl, className);
+                if (clazz == null) {
+                    log(Log.DEBUG, TAG, "class not present: " + className, null);
+                    continue;
+                }
+                for (String method : PM_METHODS) {
+                    hookMethod(clazz, method);
+                }
+            }
+        } else {
+            Class<?> pmClass = resolvePackageManagerClass(cl);
+            if (pmClass == null) {
+                log(Log.WARN, TAG, "ApplicationPackageManager not found in " + pkg, null);
+                return;
+            }
+            for (String method : PM_METHODS) {
+                hookMethod(pmClass, method);
+            }
         }
 
-        hookMethod(pmClass, "getReceiverInfo");
-        hookMethod(pmClass, "getReceiverInfoAsUser");
-        hookMethod(pmClass, "getPackageInfo");
-        hookMethod(pmClass, "getPackageInfoAsUser");
-
         log(Log.INFO, TAG, pkg + " hook installation finished", null);
+    }
+
+    private Class<?> findClass(ClassLoader cl, String name) {
+        Class<?> found = loadClass(name, cl);
+        if (found != null) {
+            return found;
+        }
+        // system_server classes are not always visible from the module classloader;
+        // try the other common classloaders before giving up.
+        found = loadClass(name, Thread.currentThread().getContextClassLoader());
+        if (found != null) {
+            return found;
+        }
+        found = loadClass(name, ClassLoader.getSystemClassLoader());
+        if (found != null) {
+            return found;
+        }
+        return loadClass(name, null);
+    }
+
+    private Class<?> loadClass(String name, ClassLoader cl) {
+        try {
+            return Class.forName(name, false, cl);
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     /**
@@ -61,10 +117,9 @@ public class HookEntry extends XposedModule {
      * renamed. Fall back to the concrete class of the process PackageManager instance.
      */
     private Class<?> resolvePackageManagerClass(ClassLoader cl) {
-        try {
-            return Class.forName("android.app.ApplicationPackageManager", false, cl);
-        } catch (Throwable ignored) {
-            // Fall through.
+        Class<?> clazz = findClass(cl, "android.app.ApplicationPackageManager");
+        if (clazz != null) {
+            return clazz;
         }
         try {
             Class<?> activityThread = Class.forName("android.app.ActivityThread", false, cl);
@@ -88,18 +143,21 @@ public class HookEntry extends XposedModule {
                 continue;
             }
 
-            String id = "pm:" + methodName + "/" + method.getParameterCount();
+            String id = "pm:" + pmClass.getSimpleName() + ":" + methodName
+                    + "/" + method.getParameterCount();
             hook(method).setId(id).intercept(chain -> {
                 Object result = chain.proceed();
                 patchResult(result);
                 return result;
             });
             installed++;
-            log(Log.INFO, TAG, "hooked " + methodName + "/" + method.getParameterCount(), null);
+            log(Log.INFO, TAG, "hooked " + pmClass.getSimpleName() + "#" + methodName
+                    + "/" + method.getParameterCount(), null);
         }
 
         if (installed == 0) {
-            log(Log.WARN, TAG, "target not found: " + methodName, null);
+            log(Log.DEBUG, TAG, "target not found: " + pmClass.getSimpleName()
+                    + "#" + methodName, null);
         }
     }
 
@@ -109,27 +167,32 @@ public class HookEntry extends XposedModule {
             return false;
         }
 
-        if ("getReceiverInfo".equals(methodName) || "getReceiverInfoAsUser".equals(methodName)) {
+        if ("getReceiverInfo".equals(methodName) || "getReceiverInfoAsUser".equals(methodName)
+                || "getActivityInfo".equals(methodName)) {
             return method.getReturnType() == ActivityInfo.class
                     && params[0] == ComponentName.class;
         }
-        if ("getPackageInfo".equals(methodName) || "getPackageInfoAsUser".equals(methodName)) {
-            return method.getReturnType() == PackageInfo.class
-                    && params[0] == String.class;
+        if ("getPackageInfo".equals(methodName) || "getPackageInfoAsUser".equals(methodName)
+                || "generatePackageInfo".equals(methodName)) {
+            return method.getReturnType() == PackageInfo.class;
         }
         return false;
     }
 
     private void patchResult(Object result) {
-        if (result instanceof ActivityInfo) {
-            patchActivityInfo((ActivityInfo) result);
-        } else if (result instanceof PackageInfo) {
-            ActivityInfo[] receivers = ((PackageInfo) result).receivers;
-            if (receivers != null) {
-                for (ActivityInfo info : receivers) {
-                    patchActivityInfo(info);
+        try {
+            if (result instanceof ActivityInfo) {
+                patchActivityInfo((ActivityInfo) result);
+            } else if (result instanceof PackageInfo) {
+                ActivityInfo[] receivers = ((PackageInfo) result).receivers;
+                if (receivers != null) {
+                    for (ActivityInfo info : receivers) {
+                        patchActivityInfo(info);
+                    }
                 }
             }
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "failed to patch result", t);
         }
     }
 
