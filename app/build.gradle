@@ -1,0 +1,49 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'io.github.imaegoo.hyperminuswidget'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "io.github.imaegoo.hyperminuswidget"
+        minSdk 30
+        targetSdk 35
+        versionCode 1
+        versionName "1.0.0"
+    }
+
+    signingConfigs {
+        // Public test keystore, committed on purpose so every CI run produces the
+        // same signature and users can upgrade in place. Not a security boundary.
+        stable {
+            storeFile rootProject.file('keystore/hyperminuswidget.p12')
+            storePassword 'hyperminuswidget'
+            keyAlias 'hyperminuswidget'
+            keyPassword 'hyperminuswidget'
+            storeType 'pkcs12'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.stable
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        abortOnError false
+    }
+}
+
+dependencies {
+    compileOnly 'io.github.libxposed:api:102.0.0'
+    compileOnly 'androidx.annotation:annotation:1.8.2'
+}
