@@ -6,7 +6,6 @@ import android.content.pm.PackageInfo;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.IBinder;
-import android.os.ServiceManager;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -281,7 +280,9 @@ public class HookEntry extends XposedModule {
 
         boolean bound = false;
         try {
-            IBinder binder = ServiceManager.getService("appwidget");
+            Class<?> serviceManager = Class.forName("android.os.ServiceManager");
+            IBinder binder = (IBinder) serviceManager
+                    .getMethod("getService", String.class).invoke(null, "appwidget");
             Class<?> stub = Class.forName(
                     "com.android.internal.appwidget.IAppWidgetService$Stub",
                     false, systemClassLoader);
