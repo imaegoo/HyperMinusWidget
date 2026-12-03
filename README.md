@@ -13,15 +13,12 @@
 - 判定依据是桌面/智能助理读取 `PackageManager.getReceiverInfo(...).metaData` 中的 `miuiWidget` 布尔值。
 - HyperOS 4 的桌面是 Flutter/Rust 进程，由 child zygote 启动，Xposed 无法注入，所以模块改为在 `system_server` 的 PackageManager 出口统一补标记。
 - 模块 hook `com.android.server.pm.IPackageManagerBase` / `ComputerEngine` 的 `getReceiverInfo`、`getActivityInfo`、`getPackageInfo`、`generatePackageInfo`，只在 receiver 声明了 `android.appwidget.provider` 时补上该键。
-- 作用域：`system`（系统框架）、`com.miui.home`、`com.miui.personalassistant`。其中桌面进程实际注入不了，保留它只是为以后版本/框架留的兼容项；真正生效的是 `system`。
+- 作用域：只需要 `system`（系统框架）。桌面进程由 child zygote 启动，Xposed 无法注入，所以不再推荐加入桌面作用域；智能助理也通过系统 PackageManager 读到补丁后的元数据，无需单独注入。
 
 ## 安装
 
 1. 使用 Vector / LSPosed（libxposed API 102）加载本模块。
-2. 在模块管理器中启用，并勾选作用域：
-   - **系统框架**（`system` / system_server）
-   - 智能助理 / 负一屏（`com.miui.personalassistant`）
-   - 桌面（`com.miui.home`，可选项）
+2. 在模块管理器中启用，并只勾选 **系统框架**（`system` / system_server）。
 3. 重启手机（system_server 必须重启才会加载模块）。
 4. 长按拖动任意第三方小部件到屏幕左边缘，应出现负一屏投放区。
 
