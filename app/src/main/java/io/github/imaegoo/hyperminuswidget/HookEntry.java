@@ -3,6 +3,7 @@ package io.github.imaegoo.hyperminuswidget;
 import android.content.ComponentName;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
+import android.os.Binder;
 import android.os.Bundle;
 import android.util.Log;
 
@@ -34,10 +35,13 @@ public class HookEntry extends XposedModule {
     private static final String KEY_MIUI_WIDGET = "miuiWidget";
     private static final Set<String> LOGGED = Collections.synchronizedSet(new HashSet<>());
 
-    /** Class that answers IPackageManager.getReceiverInfo in system_server. */
+    /**
+     * External IPackageManager entry point only. Internal services (AppWidgetServiceImpl,
+     * launcher catalog) call ComputerEngine directly, so they keep seeing the real metadata;
+     * this is what keeps third-party widgets visible in the home widget picker.
+     */
     private static final String[] SYSTEM_PM_CLASSES = {
             "com.android.server.pm.IPackageManagerBase",
-            "com.android.server.pm.ComputerEngine",
     };
 
     private static final String[] PM_METHODS = {
@@ -147,7 +151,15 @@ public class HookEntry extends XposedModule {
                     + "/" + method.getParameterCount();
             hook(method).setId(id).intercept(chain -> {
                 Object result = chain.proceed();
-                patchResult(result);
+                int widgets = patchResult(result);
+                if (widgets > 0) {
+                    log(Log.INFO, TAG, "query " + pmClass.getSimpleName() + "#" + methodName
+                            + " uid=" + Binder.getCallingUid()
+                            + " pid=" + Binder.getCallingPid()
+                            + " target=" + String.valueOf(chain.getArg(0))
+                            + " flags=" + number(chain.getArg(1))
+                            + " widgets=" + widgets, null);
+                }
                 return result;
             });
             installed++;
@@ -179,35 +191,41 @@ public class HookEntry extends XposedModule {
         return false;
     }
 
-    private void patchResult(Object result) {
+    private int patchResult(Object result) {
+        int widgets = 0;
         try {
             if (result instanceof ActivityInfo) {
-                patchActivityInfo((ActivityInfo) result);
+                widgets += patchActivityInfo((ActivityInfo) result);
             } else if (result instanceof PackageInfo) {
                 ActivityInfo[] receivers = ((PackageInfo) result).receivers;
                 if (receivers != null) {
                     for (ActivityInfo info : receivers) {
-                        patchActivityInfo(info);
+                        widgets += patchActivityInfo(info);
                     }
                 }
             }
         } catch (Throwable t) {
             log(Log.WARN, TAG, "failed to patch result", t);
         }
+        return widgets;
     }
 
-    /** Mark an app widget provider receiver as a MIUI widget. */
-    private void patchActivityInfo(ActivityInfo info) {
+    private static long number(Object value) {
+        return value instanceof Number ? ((Number) value).longValue() : -1L;
+    }
+
+    /** Mark an app widget provider receiver as a MIUI widget; returns 1 if it is one. */
+    private int patchActivityInfo(ActivityInfo info) {
         if (info == null) {
-            return;
+            return 0;
         }
 
         Bundle metaData = info.metaData;
         if (metaData == null || !metaData.containsKey(KEY_WIDGET_PROVIDER)) {
-            return;
+            return 0;
         }
         if (metaData.getBoolean(KEY_MIUI_WIDGET, false)) {
-            return;
+            return 1;
         }
 
         try {
@@ -220,5 +238,6 @@ public class HookEntry extends XposedModule {
         } catch (Throwable t) {
             log(Log.WARN, TAG, "failed to mark " + info.packageName + "/" + info.name, t);
         }
+        return 1;
     }
 }
