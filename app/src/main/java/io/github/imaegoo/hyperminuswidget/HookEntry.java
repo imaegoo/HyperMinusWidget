@@ -5,12 +5,12 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
 import android.os.Binder;
 import android.os.Bundle;
-import android.os.IBinder;
 import android.os.SystemClock;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.HashSet;
@@ -38,11 +38,12 @@ public class HookEntry extends XposedModule {
     private static final String KEY_WIDGET_PROVIDER = "android.appwidget.provider";
     private static final String KEY_MIUI_WIDGET = "miuiWidget";
     private static final Set<String> LOGGED = Collections.synchronizedSet(new HashSet<>());
-    private static final Map<String, Boolean> BOUND_CACHE = new ConcurrentHashMap<>();
-    private static final Map<String, Long> BOUND_CHECKED_AT = new ConcurrentHashMap<>();
-    private static final long BOUND_CACHE_MS = 5000L;
+    private static final Set<String> BOUND_PROVIDERS = ConcurrentHashMap.newKeySet();
+    private static final Set<String> HOOKED_STATE_METHODS = Collections.synchronizedSet(new HashSet<>());
+    private static final long REFRESH_THROTTLE_MS = 250L;
     private static final long APP_UID_START = 10000L;
-    private static ClassLoader systemClassLoader;
+    private static volatile Object appWidgetService;
+    private static volatile long lastRefresh;
 
     /**
      * External IPackageManager entry point only. Internal services (AppWidgetServiceImpl,
@@ -75,7 +76,7 @@ public class HookEntry extends XposedModule {
         log(Log.INFO, TAG, pkg + " loaded, installing widget metadata hooks", null);
 
         if (systemServer) {
-            systemClassLoader = cl;
+            hookAppWidgetState(cl);
             for (String className : SYSTEM_PM_CLASSES) {
                 Class<?> clazz = findClass(cl, className);
                 if (clazz == null) {
@@ -262,6 +263,46 @@ public class HookEntry extends XposedModule {
         return 1;
     }
 
+    /** Track AppWidgetServiceImpl state so we know which providers already have instances. */
+    private void hookAppWidgetState(ClassLoader cl) {
+        Class<?> service = findClass(cl, "com.android.server.appwidget.AppWidgetServiceImpl");
+        if (service == null) {
+            log(Log.WARN, TAG, "AppWidgetServiceImpl not found", null);
+            return;
+        }
+
+        for (Method method : service.getDeclaredMethods()) {
+            String name = method.getName();
+            boolean target = "systemServicesReady".equals(name)
+                    || "startListening".equals(name)
+                    || "bindLoadedWidgetsLocked".equals(name)
+                    || "bindAppWidgetId".equals(name)
+                    || "deleteAppWidgetId".equals(name)
+                    || "ensureGroupStateLoadedLocked".equals(name);
+            if (!target) {
+                continue;
+            }
+
+            String id = "aw:" + name + "/" + method.getParameterCount();
+            if (!HOOKED_STATE_METHODS.add(id)) {
+                continue;
+            }
+
+            hook(method).setId(id).intercept(chain -> {
+                Object result = chain.proceed();
+                Object self = chain.getThisObject();
+                if (self != null
+                        && "com.android.server.appwidget.AppWidgetServiceImpl"
+                        .equals(self.getClass().getName())) {
+                    appWidgetService = self;
+                    refreshBoundProviders(true);
+                }
+                return result;
+            });
+        }
+        log(Log.INFO, TAG, "hooked AppWidgetServiceImpl state methods", null);
+    }
+
     /** True when this provider has at least one widget instance bound to a host. */
     private boolean hasBoundWidget(ComponentName provider) {
         if (Binder.getCallingUid() < APP_UID_START) {
@@ -269,33 +310,44 @@ public class HookEntry extends XposedModule {
             // not part of the picker or drag check; leave their metadata untouched.
             return false;
         }
+        refreshBoundProviders(false);
+        return BOUND_PROVIDERS.contains(provider.flattenToString());
+    }
 
-        String key = provider.flattenToString();
+    private void refreshBoundProviders(boolean force) {
+        Object service = appWidgetService;
+        if (service == null) {
+            return;
+        }
+
         long now = SystemClock.elapsedRealtime();
-        Long checkedAt = BOUND_CHECKED_AT.get(key);
-        if (checkedAt != null && now - checkedAt < BOUND_CACHE_MS) {
-            Boolean cached = BOUND_CACHE.get(key);
-            return cached != null && cached;
+        if (!force && now - lastRefresh < REFRESH_THROTTLE_MS) {
+            return;
         }
+        lastRefresh = now;
 
-        boolean bound = false;
         try {
-            Class<?> serviceManager = Class.forName("android.os.ServiceManager");
-            IBinder binder = (IBinder) serviceManager
-                    .getMethod("getService", String.class).invoke(null, "appwidget");
-            Class<?> stub = Class.forName(
-                    "com.android.internal.appwidget.IAppWidgetService$Stub",
-                    false, systemClassLoader);
-            Object service = stub.getMethod("asInterface", IBinder.class).invoke(null, binder);
-            Method method = service.getClass().getMethod("getAppWidgetIds", ComponentName.class);
-            int[] ids = (int[]) method.invoke(service, provider);
-            bound = ids != null && ids.length > 0;
-        } catch (Throwable t) {
-            log(Log.DEBUG, TAG, "bound check failed for " + key, t);
-        }
+            Field widgetsField = service.getClass().getDeclaredField("mWidgets");
+            widgetsField.setAccessible(true);
+            Object value = widgetsField.get(service);
+            if (!(value instanceof Iterable)) {
+                return;
+            }
 
-        BOUND_CACHE.put(key, bound);
-        BOUND_CHECKED_AT.put(key, now);
-        return bound;
+            Set<String> providers = new HashSet<>();
+            for (Object widget : (Iterable<?>) value) {
+                Object provider = getField(widget, "provider");
+                Object providerId = getField(provider, "id");
+                Object component = getField(providerId, "componentName");
+                if (component instanceof ComponentName) {
+                    providers.add(((ComponentName) component).flattenToString());
+                }
+            }
+
+            BOUND_PROVIDERS.clear();
+            BOUND_PROVIDERS.addAll(providers);
+        } catch (Throwable t) {
+            log(Log.DEBUG, TAG, "refresh bound providers failed", t);
+        }
     }
 }
