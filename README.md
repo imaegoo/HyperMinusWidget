@@ -12,8 +12,9 @@
 
 - 判定依据是桌面/智能助理读取 `PackageManager.getReceiverInfo(...).metaData` 中的 `miuiWidget` 布尔值。
 - HyperOS 4 的桌面是 Flutter/Rust 进程，由 child zygote 启动，Xposed 无法注入，所以模块改为在 `system_server` 的 PackageManager 出口统一补标记。
-- 模块只 hook `com.android.server.pm.IPackageManagerBase`（外部 Binder 入口）的 `getReceiverInfo`、`getActivityInfo`、`getPackageInfo`，只在 receiver 声明了 `android.appwidget.provider` 时补上该键。
-- 桌面内部的 `AppWidgetManager` / 小部件目录走的是 `ComputerEngine`，不经过这个出口，所以小部件选择器里仍按普通安卓小部件显示，不会被误判成 MIUI 小部件而隐藏。
+- 模块只 hook `com.android.server.pm.IPackageManagerBase`（外部 Binder 入口）的 `getReceiverInfo`、`getActivityInfo`、`getPackageInfo`。
+- 只有**已经放在桌面/负一屏上的小部件**（`AppWidgetService` 里存在已绑定的实例）才会补上 `miuiWidget=true`。还没添加的小部件保持原样，因此桌面小部件选择器会正常显示第三方小部件。
+- 桌面拖动判定读取的是已添加小部件的元数据，所以已添加的小部件可以直接拖到负一屏；想拖新的小部件，先在桌面正常添加，再拖动即可。
 - 作用域：只需要 `system`（系统框架）。桌面进程由 child zygote 启动，Xposed 无法注入，所以不再推荐加入桌面作用域；智能助理也通过系统 PackageManager 读到补丁后的元数据，无需单独注入。
 
 ## 安装

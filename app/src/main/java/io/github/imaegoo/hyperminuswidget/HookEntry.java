@@ -5,6 +5,9 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
 import android.os.Binder;
 import android.os.Bundle;
+import android.os.IBinder;
+import android.os.ServiceManager;
+import android.os.SystemClock;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -12,7 +15,9 @@ import androidx.annotation.NonNull;
 import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.libxposed.api.XposedModule;
 
@@ -34,6 +39,11 @@ public class HookEntry extends XposedModule {
     private static final String KEY_WIDGET_PROVIDER = "android.appwidget.provider";
     private static final String KEY_MIUI_WIDGET = "miuiWidget";
     private static final Set<String> LOGGED = Collections.synchronizedSet(new HashSet<>());
+    private static final Map<String, Boolean> BOUND_CACHE = new ConcurrentHashMap<>();
+    private static final Map<String, Long> BOUND_CHECKED_AT = new ConcurrentHashMap<>();
+    private static final long BOUND_CACHE_MS = 5000L;
+    private static final long APP_UID_START = 10000L;
+    private static ClassLoader systemClassLoader;
 
     /**
      * External IPackageManager entry point only. Internal services (AppWidgetServiceImpl,
@@ -66,6 +76,7 @@ public class HookEntry extends XposedModule {
         log(Log.INFO, TAG, pkg + " loaded, installing widget metadata hooks", null);
 
         if (systemServer) {
+            systemClassLoader = cl;
             for (String className : SYSTEM_PM_CLASSES) {
                 Class<?> clazz = findClass(cl, className);
                 if (clazz == null) {
@@ -214,7 +225,13 @@ public class HookEntry extends XposedModule {
         return value instanceof Number ? ((Number) value).longValue() : -1L;
     }
 
-    /** Mark an app widget provider receiver as a MIUI widget; returns 1 if it is one. */
+    /**
+     * Mark an app widget provider receiver as a MIUI widget; returns 1 if it is one.
+     *
+     * <p>Only providers that already have a widget instance placed on a host (home screen or
+     * the assistant) are marked. Providers that are merely available in the picker stay
+     * unmarked, which keeps third-party widgets visible in the home widget picker.
+     */
     private int patchActivityInfo(ActivityInfo info) {
         if (info == null) {
             return 0;
@@ -229,15 +246,55 @@ public class HookEntry extends XposedModule {
         }
 
         try {
+            ComponentName provider = new ComponentName(info.packageName, info.name);
+            if (!hasBoundWidget(provider)) {
+                return 1;
+            }
+
             metaData.putBoolean(KEY_MIUI_WIDGET, true);
 
             String key = info.packageName + "/" + info.name;
             if (LOGGED.size() < 40 && LOGGED.add(key)) {
-                log(Log.INFO, TAG, "marked widget provider: " + key, null);
+                log(Log.INFO, TAG, "marked bound widget provider: " + key, null);
             }
         } catch (Throwable t) {
             log(Log.WARN, TAG, "failed to mark " + info.packageName + "/" + info.name, t);
         }
         return 1;
+    }
+
+    /** True when this provider has at least one widget instance bound to a host. */
+    private boolean hasBoundWidget(ComponentName provider) {
+        if (Binder.getCallingUid() < APP_UID_START) {
+            // system_server internal calls (e.g. AppWidgetService loading providers) are
+            // not part of the picker or drag check; leave their metadata untouched.
+            return false;
+        }
+
+        String key = provider.flattenToString();
+        long now = SystemClock.elapsedRealtime();
+        Long checkedAt = BOUND_CHECKED_AT.get(key);
+        if (checkedAt != null && now - checkedAt < BOUND_CACHE_MS) {
+            Boolean cached = BOUND_CACHE.get(key);
+            return cached != null && cached;
+        }
+
+        boolean bound = false;
+        try {
+            IBinder binder = ServiceManager.getService("appwidget");
+            Class<?> stub = Class.forName(
+                    "com.android.internal.appwidget.IAppWidgetService$Stub",
+                    false, systemClassLoader);
+            Object service = stub.getMethod("asInterface", IBinder.class).invoke(null, binder);
+            Method method = service.getClass().getMethod("getAppWidgetIds", ComponentName.class);
+            int[] ids = (int[]) method.invoke(service, provider);
+            bound = ids != null && ids.length > 0;
+        } catch (Throwable t) {
+            log(Log.DEBUG, TAG, "bound check failed for " + key, t);
+        }
+
+        BOUND_CACHE.put(key, bound);
+        BOUND_CHECKED_AT.put(key, now);
+        return bound;
     }
 }
