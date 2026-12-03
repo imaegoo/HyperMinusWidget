@@ -350,4 +350,17 @@ public class HookEntry extends XposedModule {
             log(Log.DEBUG, TAG, "refresh bound providers failed", t);
         }
     }
+
+    private static Object getField(Object target, String name) throws Exception {
+        for (Class<?> clazz = target.getClass(); clazz != null; clazz = clazz.getSuperclass()) {
+            try {
+                Field field = clazz.getDeclaredField(name);
+                field.setAccessible(true);
+                return field.get(target);
+            } catch (NoSuchFieldException ignored) {
+                // Continue with the superclass.
+            }
+        }
+        return null;
+    }
 }
